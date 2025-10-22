@@ -1,0 +1,517 @@
+#include <MCUFRIEND_kbv.h>
+#include <Adafruit_GFX.h>
+#include <TouchScreen.h>
+#include <math.h>
+
+// -------------------- CONFIGURATION --------------------
+#define IGNORE_LEAD_OFF_DETECTION 1 // 1 = bypass faulty lead-off hardware
+
+#define SAMPLE_RATE_HZ 100
+#define TOUCH_PRESENT 1
+
+// ---- PINS ----
+#define BUTTON_PIN 2
+#define LO_PLUS_PIN 22
+#define LO_MINUS_PIN 24
+#define ECG_PIN A8
+
+// ---- TIMING & DEBOUNCE ----
+#define DEBOUNCE_MS 300
+#define STARTUP_IGNORE_MS 1000
+#define HRV_UPDATE_INTERVAL_MS 5000 // Update HRV stats every 5 seconds
+
+// ---- SIGNAL PROCESSING ----
+#define MOVING_AVG_SIZE 10
+
+// THRESH_MULT for amplitude detection
+#define THRESH_MULT 1.8f // Adjusted slightly as slope is now the primary detector
+
+// Refractory period to prevent double-detection on one beat
+#define REFRACTORY_MS 300
+
+#define ECG_SCALE 0.8
+#define BASELINE_ALPHA 0.005f
+#define RMS_ALPHA 0.005f
+
+// Minimum peak amplitude above baseline (ADC units) to reject tiny bumps
+#define MIN_PEAK_AMPLITUDE 18
+
+// ---- NEW: Slope-based Detection Parameters ----
+#define SLOPE_RMS_ALPHA 0.005f  // Alpha for tracking the running average of the slope
+#define SLOPE_THRESH_MULT 2.5f  // How many times the average slope the current slope must be to trigger
+#define MIN_PEAK_SLOPE 2.0f     // Absolute minimum slope (ADC units/sample) to be a peak candidate
+
+// ---- HRV ----
+#define RR_BUFFER_SIZE 120
+#define MIN_BEATS_FOR_HRV 20
+
+// RR bounds to reject physiologically impossible/likely-noise intervals (ms)
+#define MIN_RR_MS 300
+#define MAX_RR_MS 1500
+
+// ---- DISPLAY ----
+#define SCREEN_WIDTH 320
+#define SCREEN_HEIGHT 240
+#define ECG_Y_START 120
+#define ECG_HEIGHT 115
+#define ECG_BASELINE (ECG_Y_START + ECG_HEIGHT/2)
+#define BUTTON_X 100
+#define BUTTON_Y 205
+#define BUTTON_W 120
+#define BUTTON_H 32
+#define STOP_BUTTON_X 230
+#define STOP_BUTTON_Y 10
+#define STOP_BUTTON_W 80
+#define STOP_BUTTON_H 32
+
+// Touchscreen
+#define YP A3
+#define XM A2
+#define YM 9
+#define XP 8
+#define TS_MINX 120
+#define TS_MAXX 900
+#define TS_MINY 70
+#define TS_MAXY 920
+#define MINPRESSURE 100
+#define MAXPRESSURE 1000
+
+// Colors
+#define BLACK   0x0000
+#define BLUE    0x001F
+#define RED     0xF800
+#define GREEN   0x07E0
+#define WHITE   0xFFFF
+#define GRID_COLOR 0x3186
+#define GRAY_TEXT 0x8410
+
+// -------------------- OBJECTS --------------------
+MCUFRIEND_kbv tft;
+TouchScreen ts = TouchScreen(XP, YP, XM, YM, 300);
+
+// -------------------- STATE MACHINE --------------------
+enum State { WELCOME, GUIDE, MEASURING };
+State currentState = WELCOME;
+
+// -------------------- GLOBALS --------------------
+unsigned long lastSampleTime = 0;
+unsigned long lastPeakTime = 0;
+unsigned long previousPeakTime = 0;
+unsigned long lastTouchTime = 0;
+unsigned long startupIgnoreUntil = 0;
+unsigned long lastStateChangeTime = 0;
+unsigned long lastHrvUpdateTime = 0;
+unsigned long lastDynUpdateTime = 0;
+
+int sampleBuffer[MOVING_AVG_SIZE];
+int sampleBufIdx = 0;
+float baseline = 512.0f;
+float rms = 0.0f;
+float avgBPM = 0.0f;
+float sumBPM = 0.0f;
+unsigned long totalValidBeats = 0;
+bool leadOff = false;
+int ecgX = 0;
+int prevPlotY = ECG_BASELINE;
+
+// HRV Data
+float rrIntervals[RR_BUFFER_SIZE];
+int rrIntervalsIndex = 0;
+bool rrBufferIsFilling = true;
+float hrv_sdnn = 0.0f;
+float hrv_rmssd = 0.0f;
+
+// For rising-edge and slope detection
+float prevSmoothed = 0.0f;
+float rms_slope = 0.0f; // NEW: To track the running RMS of the signal's slope
+
+// -------------------- FORWARD DECLARATIONS --------------------
+void startMeasuring();
+void updateMeasurement();
+void stopMeasuring();
+void showGuide();
+void drawWelcome();
+void handleInput();
+void drawStaticDashboard();
+void updateDynamicNumbers(bool force = false);
+void calculateHRV();
+bool readTouchDebounced(int &outX, int &outY);
+void drawButton(const String &text, int x, int y, int w, int h, uint16_t bg, uint16_t fg);
+void drawGrid();
+void restoreGridStrip(int x);
+
+// -------------------- SETUP & LOOP --------------------
+void setup() {
+  Serial.begin(115200);
+  Serial.println("ECG Monitor Initialized.");
+
+  pinMode(LO_PLUS_PIN, INPUT_PULLUP);
+  pinMode(LO_MINUS_PIN, INPUT_PULLUP);
+
+  uint16_t ID = tft.readID();
+  tft.begin(ID);
+  tft.setRotation(1);
+
+  // initialize sample buffer with midpoint to avoid initial spikes
+  for (int i = 0; i < MOVING_AVG_SIZE; ++i) sampleBuffer[i] = 512;
+
+  startupIgnoreUntil = millis() + STARTUP_IGNORE_MS;
+  drawWelcome();
+}
+
+void loop() {
+  handleInput();
+  if (currentState == MEASURING) {
+    updateMeasurement();
+  }
+  delay(2);
+}
+
+// -------------------- INPUT HANDLING --------------------
+// MODIFIED: This function now treats a touch anywhere on the screen as the main input.
+void handleInput() {
+  if (millis() - lastStateChangeTime < 400) return;
+  if (millis() < startupIgnoreUntil) return;
+
+  int tx, ty;
+  // If a valid touch is detected, perform an action based on the current state.
+  if (readTouchDebounced(tx, ty) && (millis() - lastTouchTime > DEBOUNCE_MS)) {
+    lastTouchTime = millis();
+    lastStateChangeTime = millis();
+
+    switch(currentState) {
+      case WELCOME:
+        showGuide();        // Any touch on welcome screen advances to the guide.
+        break;
+      case GUIDE:
+        startMeasuring();   // Any touch on the guide screen starts the measurement.
+        break;
+      case MEASURING:
+        stopMeasuring();    // Any touch on the measurement screen stops it.
+        break;
+    }
+  }
+}
+
+// -------------------- MEASUREMENT --------------------
+void startMeasuring() {
+  currentState = MEASURING;
+  lastStateChangeTime = millis();
+  
+  sumBPM = 0.0; avgBPM = 0.0;
+  totalValidBeats = 0;
+  lastPeakTime = 0; previousPeakTime = 0;
+  rms = 0.0;
+  rms_slope = 0.0; // NEW: Initialize slope RMS
+  ecgX = 0; prevPlotY = ECG_BASELINE;
+  lastHrvUpdateTime = millis();
+  lastDynUpdateTime = 0;
+
+  rrIntervalsIndex = 0;
+  rrBufferIsFilling = true;
+  for(int i=0; i<RR_BUFFER_SIZE; i++) rrIntervals[i] = 0.0f;
+  hrv_sdnn = 0.0f; hrv_rmssd = 0.0f;
+
+  // Initialize sample buffer with a few real reads to set baseline
+  long accum = 0;
+  for (int i = 0; i < MOVING_AVG_SIZE; ++i) {
+    int r = analogRead(ECG_PIN);
+    sampleBuffer[i] = r;
+    accum += r;
+    delay(5);
+  }
+  baseline = (float)accum / MOVING_AVG_SIZE;
+  prevSmoothed = baseline;
+
+  drawStaticDashboard();
+  Serial.println("Measurement started.");
+}
+
+void updateMeasurement() {
+  if (millis() - lastSampleTime < (1000 / SAMPLE_RATE_HZ)) return;
+  lastSampleTime = millis();
+  
+  #if IGNORE_LEAD_OFF_DETECTION == 1
+    leadOff = false;
+  #else
+    leadOff = (digitalRead(LO_PLUS_PIN) == HIGH) || (digitalRead(LO_MINUS_PIN) == HIGH);
+  #endif
+
+  // --- Signal Processing ---
+  int raw = analogRead(ECG_PIN);
+  float smoothed = 0.0f;
+  sampleBuffer[sampleBufIdx] = raw;
+  sampleBufIdx = (sampleBufIdx + 1) % MOVING_AVG_SIZE;
+  for (int i = 0; i < MOVING_AVG_SIZE; i++) smoothed += sampleBuffer[i];
+  smoothed /= MOVING_AVG_SIZE;
+  
+  baseline = (1.0f - BASELINE_ALPHA) * baseline + BASELINE_ALPHA * smoothed;
+  
+  // --- Beat Detection (REVISED ALGORITHM) ---
+  float slope = smoothed - prevSmoothed;
+  float dev = fabs(smoothed - baseline);
+  rms = (1.0f - RMS_ALPHA) * rms + RMS_ALPHA * dev;
+  float amplitude_threshold = rms * THRESH_MULT;
+
+  rms_slope = (1.0f - SLOPE_RMS_ALPHA) * rms_slope + SLOPE_RMS_ALPHA * fabs(slope);
+  float slope_threshold = rms_slope * SLOPE_THRESH_MULT;
+  
+  if (millis() - lastPeakTime > REFRACTORY_MS) {
+    
+    bool amplitude_ok = (smoothed - baseline > amplitude_threshold) && (smoothed - baseline > MIN_PEAK_AMPLITUDE);
+    bool slope_ok = (slope > slope_threshold) && (slope > MIN_PEAK_SLOPE);
+
+    if (!leadOff && amplitude_ok && slope_ok) {
+        // --- BEAT DETECTED ---
+        unsigned long thisPeak = millis();
+        if (previousPeakTime > 0) {
+            float rrInterval = (float)(thisPeak - previousPeakTime); // ms
+            if (rrInterval >= MIN_RR_MS && rrInterval <= MAX_RR_MS) {
+                totalValidBeats++;
+                float currentBPM = 60000.0f / rrInterval;
+                sumBPM += currentBPM;
+                avgBPM = sumBPM / totalValidBeats;
+
+                Serial.print("BEAT: ");
+                Serial.print((int)rrInterval);
+                Serial.print("ms, BPM: ");
+                Serial.println((int)currentBPM);
+
+                rrIntervals[rrIntervalsIndex] = rrInterval;
+                rrIntervalsIndex++;
+                if (rrIntervalsIndex >= RR_BUFFER_SIZE) {
+                    rrIntervalsIndex = 0;
+                    rrBufferIsFilling = false;
+                }
+            } else {
+                Serial.print("REJECTED RR: "); Serial.print((int)rrInterval); Serial.println(" ms");
+            }
+        }
+        previousPeakTime = thisPeak;
+        lastPeakTime = thisPeak;
+    }
+  }
+
+  prevSmoothed = smoothed;
+  
+  // --- Periodic HRV ---
+  if (millis() - lastHrvUpdateTime > HRV_UPDATE_INTERVAL_MS) {
+      calculateHRV();
+      lastHrvUpdateTime = millis();
+      updateDynamicNumbers(true);
+  }
+
+  // --- Plot ECG ---
+  int y = ECG_BASELINE - (int)((smoothed - baseline) * ECG_SCALE);
+  y = constrain(y, ECG_Y_START, ECG_Y_START + ECG_HEIGHT - 1);
+
+  tft.fillRect(ecgX, ECG_Y_START, 2, ECG_HEIGHT, BLACK);
+  restoreGridStrip(ecgX);
+
+  int prevX = (ecgX == 0) ? SCREEN_WIDTH - 1 : ecgX - 1;
+  tft.drawLine(prevX, prevPlotY, ecgX, y, GREEN);
+  prevPlotY = y;
+  ecgX = (ecgX + 1) % SCREEN_WIDTH;
+
+  // Update numbers on screen periodically
+  if (millis() - lastDynUpdateTime >= 500) {
+    updateDynamicNumbers();
+    lastDynUpdateTime = millis();
+  }
+}
+
+void stopMeasuring() {
+  currentState = WELCOME;
+  lastStateChangeTime = millis();
+  drawWelcome();
+  Serial.println("Measurement stopped.");
+}
+
+void calculateHRV() {
+  int count = rrBufferIsFilling ? rrIntervalsIndex : RR_BUFFER_SIZE;
+  if (count < MIN_BEATS_FOR_HRV) {
+    hrv_sdnn = 0;
+    hrv_rmssd = 0;
+    Serial.println("HRV: not enough beats yet");
+    return;
+  }
+  
+  Serial.println("Updating HRV stats...");
+
+  float sum_rr = 0.0f;
+  for (int i = 0; i < count; i++) sum_rr += rrIntervals[i];
+  float mean_rr = sum_rr / count;
+
+  float sum_sq_diff_sdnn = 0.0f;
+  for (int i = 0; i < count; i++) {
+    float d = rrIntervals[i] - mean_rr;
+    sum_sq_diff_sdnn += d * d;
+  }
+  if (count > 1) {
+    hrv_sdnn = sqrt(sum_sq_diff_sdnn / (count - 1));
+  } else {
+    hrv_sdnn = 0.0f;
+  }
+
+  float sum_sq_diff_rmssd = 0.0f;
+  for (int i = 1; i < count; i++) {
+    float d = rrIntervals[i] - rrIntervals[i - 1];
+    sum_sq_diff_rmssd += d * d;
+  }
+  if (count > 1) {
+    hrv_rmssd = sqrt(sum_sq_diff_rmssd / (count - 1));
+  } else {
+    hrv_rmssd = 0.0f;
+  }
+
+  Serial.print("SDNN: "); Serial.print(hrv_sdnn, 2);
+  Serial.print(" ms, RMSSD: "); Serial.println(hrv_rmssd, 2);
+}
+
+// -------------------- UI --------------------
+void drawWelcome() {
+  currentState = WELCOME;
+  tft.fillScreen(BLUE);
+  tft.setTextSize(3);
+  tft.setTextColor(WHITE);
+  tft.setCursor(10, 20);
+  tft.print("Portable ECG");
+  tft.setCursor(70, 55);
+  tft.print("Monitor");
+  // This button is now just a visual guide. The entire screen is touch-enabled.
+  drawButton("START", BUTTON_X, BUTTON_Y, BUTTON_W, BUTTON_H, WHITE, BLUE);
+}
+
+void showGuide() {
+  currentState = GUIDE;
+  tft.fillScreen(WHITE);
+  tft.setTextSize(2);
+  tft.setTextColor(BLACK);
+  tft.setCursor(1, 10);
+  tft.print("Instructions:");
+  tft.setCursor(10, 40);
+  tft.print("- Clean skin (alcohol)");
+  tft.setCursor(10, 70);
+  tft.print("- RA: Right Wrist");
+  tft.setCursor(10, 95);
+  tft.print("- LA: Left Wrist");
+  tft.setCursor(10, 120);
+  tft.print("- RL: Right Ankle");
+  tft.setCursor(10, 150);
+  tft.print("- Minimize movement");
+  // This button is also just a visual guide.
+  drawButton("START", BUTTON_X, BUTTON_Y, BUTTON_W, BUTTON_H, GREEN, BLACK);
+}
+
+// MODIFIED: Removed the visible STOP button and added a text prompt.
+void drawStaticDashboard() {
+  tft.fillScreen(BLACK);
+  tft.setTextSize(2);
+  tft.setTextColor(WHITE);
+  tft.setCursor(10, 15);
+  tft.print("ECG Monitor");
+  
+  // The "STOP" button is no longer drawn.
+  // drawButton("STOP", STOP_BUTTON_X, STOP_BUTTON_Y, STOP_BUTTON_W, STOP_BUTTON_H, RED, WHITE);
+  
+  // Add a small text label to tell the user how to stop.
+  tft.setTextSize(1);
+  tft.setTextColor(GRAY_TEXT);
+  tft.setCursor(220, 18);
+  tft.print("TOUCH TO STOP");
+  
+  tft.setTextSize(2);
+  tft.setTextColor(GRAY_TEXT);
+  tft.setCursor(10, 50);  tft.print("Avg HR:");
+  tft.setCursor(10, 75);  tft.print("Avg RR:");
+  tft.setCursor(170, 50); tft.print("SDNN:");
+  tft.setCursor(170, 75); tft.print("RMSSD:");
+  tft.setCursor(10, 100); tft.print("Status:");
+  
+  drawGrid();
+  updateDynamicNumbers(true);
+}
+
+void updateDynamicNumbers(bool force) {
+  static unsigned long lastUpdate = 0;
+  if (!force && (millis() - lastUpdate < 400)) return;
+  lastUpdate = millis();
+
+  tft.setTextSize(2);
+  tft.setTextColor(WHITE);
+
+  tft.fillRect(105, 50, 60, 20, BLACK); // Avg HR
+  tft.fillRect(105, 75, 60, 20, BLACK); // Avg RR
+  tft.fillRect(255, 50, 60, 20, BLACK); // SDNN
+  tft.fillRect(255, 75, 60, 20, BLACK); // RMSSD
+  tft.fillRect(105, 100, 200, 20, BLACK); // Status
+
+  tft.setCursor(105, 50);
+  if (totalValidBeats > 0) tft.print((int)avgBPM); else tft.print("---");
+
+  tft.setCursor(105, 75);
+  if (totalValidBeats > 0 && avgBPM > 0) tft.print((int)(60000.0f / avgBPM)); else tft.print("---");
+
+  tft.setCursor(255, 50);
+  if (hrv_sdnn > 0) tft.print((int)hrv_sdnn); else tft.print("---");
+
+  tft.setCursor(255, 75);
+  if (hrv_rmssd > 0) tft.print((int)hrv_rmssd); else tft.print("---");
+
+  tft.setCursor(105, 100);
+  if (leadOff) {
+      tft.setTextColor(RED);
+      tft.print("LEAD OFF");
+      tft.setTextColor(WHITE);
+  } else if (totalValidBeats < MIN_BEATS_FOR_HRV) {
+    tft.print("Analyzing...");
+  } else {
+    if (avgBPM < 60) tft.print("Slow");
+    else if (avgBPM > 100) tft.print("Fast");
+    else tft.print("Normal");
+  }
+}
+
+void drawGrid() {
+  tft.fillRect(0, ECG_Y_START, SCREEN_WIDTH, ECG_HEIGHT, BLACK);
+  for (int x = 0; x < SCREEN_WIDTH; x += 20) tft.drawFastVLine(x, ECG_Y_START, ECG_HEIGHT, GRID_COLOR);
+  for (int y = ECG_Y_START; y < ECG_Y_START + ECG_HEIGHT; y += 20) tft.drawFastHLine(0, y, SCREEN_WIDTH, GRID_COLOR);
+  tft.drawFastHLine(0, ECG_BASELINE, SCREEN_WIDTH, GREEN);
+}
+
+void restoreGridStrip(int x) {
+  if (x % 20 == 0) tft.drawFastVLine(x, ECG_Y_START, ECG_HEIGHT, GRID_COLOR);
+  for (int y = ECG_Y_START; y < ECG_Y_START + ECG_HEIGHT; y += 20) tft.drawPixel(x, y, GRID_COLOR);
+  tft.drawPixel(x, ECG_BASELINE, GREEN);
+}
+
+void drawButton(const String &text, int x, int y, int w, int h, uint16_t bg, uint16_t fg) {
+  tft.fillRoundRect(x, y, w, h, 5, bg);
+  tft.drawRoundRect(x, y, w, h, 5, WHITE);
+  tft.setTextColor(fg);
+  tft.setTextSize(2);
+  int16_t x1, y1; uint16_t tw, th;
+  tft.getTextBounds(text, 0, 0, &x1, &y1, &tw, &th);
+  int tx = x + (w - tw) / 2;
+  int ty = y + (h - th) / 2;
+  tft.setCursor(tx, ty);
+  tft.print(text);
+  tft.setTextColor(WHITE);
+}
+
+bool readTouchDebounced(int &outX, int &outY) {
+  TSPoint p1 = ts.getPoint();
+  pinMode(XM, OUTPUT); pinMode(YP, OUTPUT);
+  if (p1.z <= MINPRESSURE || p1.z >= MAXPRESSURE) return false;
+  delay(15);
+  TSPoint p2 = ts.getPoint();
+  pinMode(XM, OUTPUT); pinMode(YP, OUTPUT);
+  if (p2.z <= MINPRESSURE || p2.z >= MAXPRESSURE) return false;
+  if (abs(p1.x - p2.x) > 30 || abs(p1.y - p2.y) > 30) return false;
+  
+  int rx = (p1.x + p2.x) / 2;
+  int ry = (p1.y + p2.y) / 2;
+  outX = constrain(map(rx, TS_MINX, TS_MAXX, 0, SCREEN_WIDTH), 0, SCREEN_WIDTH - 1);
+  outY = constrain(map(ry, TS_MINY, TS_MAXY, 0, SCREEN_HEIGHT), 0, SCREEN_HEIGHT - 1);
+  return true;
+}
